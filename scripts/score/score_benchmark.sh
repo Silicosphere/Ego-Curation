@@ -77,10 +77,15 @@ if grep -qiE '\.(mp4|avi|mkv|webm)$' "$WORK/members.txt"; then
     grep -iE '\.(mp4|avi|mkv|webm)$' "$WORK/members.txt" | sort | sed -n "1,${N_VIDEOS}p" > "$WORK/picked.txt"
 else
     MODE=frames
-    # A "video" is a folder of image frames. If frames sit in a "scene/" subfolder
-    # (IntPhys), the clip folder is its parent; otherwise the frame folder itself.
-    grep -iE '\.(png|jpe?g)$' "$WORK/members.txt" | grep -v '/\(depth\|mask\)/' \
-        | sed -E 's#/[^/]+$##; s#/scene$##' | sort -u | sed -n "1,${N_VIDEOS}p" > "$WORK/picked.txt"
+    # Candidate frames: all images. If the archive has "scene/" folders (IntPhys: scene,
+    # depth, masks...), keep only those so depth/mask maps are never scored as clips.
+    grep -iE '\.(png|jpe?g)$' "$WORK/members.txt" > "$WORK/images.txt" || true
+    if grep -q '/scene/' "$WORK/images.txt"; then
+        grep '/scene/' "$WORK/images.txt" > "$WORK/images_scene.txt"
+        mv "$WORK/images_scene.txt" "$WORK/images.txt"
+    fi
+    # A "video" is the folder of frames (the parent of scene/ when frames sit in scene/).
+    sed -E 's#/[^/]+$##; s#/scene$##' "$WORK/images.txt" | sort -u | sed -n "1,${N_VIDEOS}p" > "$WORK/picked.txt"
 fi
 echo "=== mode: $MODE | picked $(wc -l < "$WORK/picked.txt") of requested $N_VIDEOS"
 [[ -s "$WORK/picked.txt" ]] || { echo "ERROR: no videos or frame folders found in archive" >&2; exit 1; }
@@ -95,9 +100,10 @@ if [[ "$MODE" == video ]]; then
         [[ -f "$s" ]] && cp "$s" "$OUT_DIR/labels/$(basename "$(dirname "$v")")_$(basename "$v").status.json" || true
     done < <(printf '%s\n' "${VIDEOS[@]}")
 else
-    # One pass over the archive, keeping only the scene frames + status.json of picked folders.
-    grep -iE '\.(png|jpe?g)$|/status\.json$' "$WORK/members.txt" | grep -v '/\(depth\|mask\)/'  \
+    # Keep only the chosen clips' frames (plus status.json labels).
+    { cat "$WORK/images.txt"; grep -E '/status\.json$' "$WORK/members.txt" || true; } \
         | grep -F -f <(sed 's#$#/#' "$WORK/picked.txt") > "$WORK/extract.txt"
+    echo "=== extracting $(wc -l < "$WORK/extract.txt") files"
     tar -xf "$TARBALL" -C "$WORK" -T "$WORK/extract.txt"
 
     mkdir -p "$WORK/videos"
