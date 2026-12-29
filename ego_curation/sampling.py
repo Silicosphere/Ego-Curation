@@ -2,17 +2,38 @@ import numpy as np
 from torchcodec.decoders import VideoDecoder
 
 
-def get_fps(vr: VideoDecoder) -> float:
-    """Extract frames-per-second from a VideoDecoder's metadata."""
+def _to_float(value) -> float | None:
+    """Convert a number or a Fraction-like (numerator/denominator) to float; None if unusable."""
+    if value is None:
+        return None
     try:
-        md = vr.metadata
-        fps = md.frame_rate
-        if isinstance(fps, (int, float)):
-            return float(fps)
-        return float(fps.numerator) / float(fps.denominator)
-    except Exception:
-        pass
-    return 30.0
+        if hasattr(value, "numerator") and hasattr(value, "denominator"):
+            value = float(value.numerator) / float(value.denominator)
+        value = float(value)
+    except (TypeError, ValueError, ZeroDivisionError):
+        return None
+    return value if value > 0 else None
+
+
+def get_fps(vr: VideoDecoder) -> float:
+    """Return the video's frames-per-second from a VideoDecoder's metadata.
+
+    Tries the attribute names used across torchcodec versions (``average_fps``, then the
+    older ``frame_rate``), then frame count / duration. Raises instead of guessing: a wrong
+    fps silently shifts every window and timestamp.
+    """
+    md = vr.metadata
+    for name in ("average_fps", "frame_rate"):
+        fps = _to_float(getattr(md, name, None))
+        if fps is not None:
+            return fps
+    duration = _to_float(getattr(md, "duration_seconds", None))
+    num_frames = getattr(md, "num_frames", None)
+    if duration is not None and num_frames:
+        return float(num_frames) / duration
+    raise RuntimeError(
+        f"Cannot determine the frame rate from the video metadata: {md!r}"
+    )
 
 
 def sample_indices(start: int, n: int, step: float, num_frames: int) -> np.ndarray:
