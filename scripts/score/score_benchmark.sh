@@ -14,12 +14,13 @@
 #   TARBALL          archive path   (default: $DATA_ROOT/benchmarks_data/$BENCH/$SPLIT.tar.gz)
 #   N_VIDEOS         how many videos to score        (default: 10)
 #   MODEL_SIZE, SAMPLE_FPS, CONTEXT_FRAMES, TARGET_FRAMES, STRIDE_DURATION   pipeline settings
+#   EXTRACT_CLIPS    1 = cut each scored segment into a clip after scoring (default), 0 = skip
 #   FRAMES_FPS       fps used only when the archive holds image-frame folders (default: 15)
 #
 # Output, named after benchmark / split / sample size / model:
 #
 #   runs_results/<BENCH>_<SPLIT>_n<N>_<model>_<jobid>/
-#       results.csv  segments/  selected_videos.txt  labels/
+#       results.csv  segments/  clips/  videos/  selected_videos.txt  labels/
 #
 # Resources come from the Ego4D profiling in score_all_folds.sh (15.6 GiB peak RSS,
 # ~1 effective core).
@@ -48,6 +49,8 @@ TARGET_FRAMES="${TARGET_FRAMES:-8}"
 STRIDE_DURATION="${STRIDE_DURATION:-6.0}"
 # Only used if the tarball holds PNG frame folders instead of ready-made videos.
 FRAMES_FPS="${FRAMES_FPS:-15}"
+# Cut every scored segment out of its video after scoring (0 to skip).
+EXTRACT_CLIPS="${EXTRACT_CLIPS:-1}"
 
 source scripts/env.sh
 
@@ -99,6 +102,13 @@ if [[ "$MODE" == video ]]; then
         s="$(dirname "$v")/status.json"
         [[ -f "$s" ]] && cp "$s" "$OUT_DIR/labels/$(basename "$(dirname "$v")")_$(basename "$v").status.json" || true
     done < <(printf '%s\n' "${VIDEOS[@]}")
+    # Keep the videos with the results: the segment CSVs point at these paths, so the
+    # clips can be cut after scoring (node-local scratch is deleted when the job ends).
+    mkdir -p "$OUT_DIR/videos"; KEPT=()
+    for v in "${VIDEOS[@]}"; do
+        d="$OUT_DIR/videos/$(echo "${v#"$WORK"/}" | tr '/' '_')"; cp "$v" "$d"; KEPT+=("$d")
+    done
+    VIDEOS=("${KEPT[@]}")
 else
     # Keep only the chosen clips' frames (plus status.json labels).
     { cat "$WORK/images.txt"; grep -E '/status\.json$' "$WORK/members.txt" || true; } \
@@ -106,12 +116,12 @@ else
     echo "=== extracting $(wc -l < "$WORK/extract.txt") files"
     tar -xf "$TARBALL" -C "$WORK" -T "$WORK/extract.txt"
 
-    mkdir -p "$WORK/videos"
+    mkdir -p "$OUT_DIR/videos"
     VIDEOS=()
     while IFS= read -r dir; do
         # e.g. dev/O1/12/3  ->  dev_O1_12_3
         name="$(echo "$dir" | sed -E 's#^\./##; s#/#_#g')"
-        out="$WORK/videos/$name.mp4"
+        out="$OUT_DIR/videos/$name.mp4"
         fdir="$WORK/$dir"; [[ -d "$fdir/scene" ]] && fdir="$fdir/scene"
         # Symlink the sorted frames as 000001.<ext>, 000002.<ext>, ... and encode that
         # image sequence (exact frame count, no glob support or timestamp rounding needed).
@@ -151,5 +161,18 @@ python3 main.py \
   --stride-duration "$STRIDE_DURATION" \
   --segments-dir "$OUT_DIR/segments" \
   --output "$OUT_DIR/results.csv"
+
+# ── 4. cut the scored segments out of the videos ─────────────────────────────
+# One sub-folder of clips per video (named after it), re-encoded for frame-accurate cuts
+# on the CPU: these clips are short, so no NVENC setup is needed.
+if [[ "$EXTRACT_CLIPS" == 1 ]]; then
+    python3 -m ego_curation.extract "$OUT_DIR"/segments/*.csv \
+      --output "$OUT_DIR/clips" \
+      --cut-mode reencode \
+      --video-codec libx264 \
+      --no-audio \
+      --jobs 4 \
+      --skip-existing
+fi
 
 echo "=== done: $(date -Iseconds) | results in $OUT_DIR ==="
