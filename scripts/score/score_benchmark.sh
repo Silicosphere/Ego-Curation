@@ -106,8 +106,26 @@ else
         # e.g. dev/O1/12/3  ->  dev_O1_12_3
         name="$(echo "$dir" | sed -E 's#^\./##; s#/#_#g')"
         out="$WORK/videos/$name.mp4"
-        ffmpeg -loglevel error -y -framerate "$FRAMES_FPS" -pattern_type glob \
-            -i "$WORK/$dir/$([[ -d "$WORK/$dir/scene" ]] && echo scene/)*.*" -c:v libx264 -pix_fmt yuv420p "$out"
+        fdir="$WORK/$dir"; [[ -d "$fdir/scene" ]] && fdir="$fdir/scene"
+        # Symlink the sorted frames as 000001.<ext>, 000002.<ext>, ... and encode that
+        # image sequence (exact frame count, no glob support or timestamp rounding needed).
+        shopt -s nullglob nocaseglob
+        frames=("$fdir"/*.png "$fdir"/*.jpg "$fdir"/*.jpeg)
+        shopt -u nullglob nocaseglob
+        if [[ ${#frames[@]} -eq 0 ]]; then
+            echo "ERROR: no frames extracted for $dir (looked in $fdir):" >&2
+            ls -la "$WORK/$dir" >&2 || true
+            exit 1
+        fi
+        ext="${frames[0]##*.}"
+        seqdir="$WORK/seq/$name"; mkdir -p "$seqdir"
+        n=0
+        for fr in "${frames[@]}"; do
+            n=$((n + 1)); ln -s "$fr" "$(printf '%s/%06d.%s' "$seqdir" "$n" "$ext")"
+        done
+        echo "=== $name: $n frames @ ${FRAMES_FPS} fps"
+        ffmpeg -loglevel error -y -framerate "$FRAMES_FPS" -i "$seqdir/%06d.$ext" \
+            -c:v libx264 -pix_fmt yuv420p "$out"
         VIDEOS+=("$out")
         [[ -f "$WORK/$dir/status.json" ]] && cp "$WORK/$dir/status.json" "$OUT_DIR/labels/$name.status.json"
     done < "$WORK/picked.txt"
