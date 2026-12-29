@@ -1,0 +1,131 @@
+#!/usr/bin/env bash
+#
+# Score a small sample of videos from any benchmark packed as a tar archive
+# (.tar.gz / .tgz / .tar) with the V-JEPA surprise pipeline.
+# Submit from the repository root:
+#
+#   sbatch scripts/score/score_benchmark.sbatch                       # intphys_v1 dev, 10 videos
+#   BENCH=intphys_v1 SPLIT=dev N_VIDEOS=20 sbatch --job-name=bench-score scripts/score/score_benchmark.sbatch
+#   TARBALL=/path/to/other.tar.gz BENCH=mybench SPLIT=test sbatch scripts/score/score_benchmark.sbatch
+#
+# Settings (environment variables, all optional):
+#   BENCH            benchmark folder / label        (default: intphys_v1)
+#   SPLIT            split name, used for the file   (default: dev)
+#   TARBALL          archive path   (default: $DATA_ROOT/benchmarks_data/$BENCH/$SPLIT.tar.gz)
+#   N_VIDEOS         how many videos to score        (default: 10)
+#   MODEL_SIZE, SAMPLE_FPS, CONTEXT_FRAMES, TARGET_FRAMES, STRIDE_DURATION   pipeline settings
+#   FRAMES_FPS       fps used only when the archive holds image-frame folders (default: 15)
+#
+# Output, named after benchmark / split / sample size / model:
+#
+#   runs_results/<BENCH>_<SPLIT>_n<N>_<model>_<jobid>/
+#       results.csv  segments/  selected_videos.txt  labels/
+#
+# Resources come from the Ego4D profiling in score_all_folds.sh (15.6 GiB peak RSS,
+# ~1 effective core).
+#
+#SBATCH --job-name=bench-score
+#SBATCH --partition=gpu
+#SBATCH --nodes=1
+#SBATCH --ntasks=1
+#SBATCH --cpus-per-task=4
+#SBATCH --gres=gpu:rtx5090:1
+#SBATCH --mem=20G
+#SBATCH --time=04:00:00
+#SBATCH --output=bench-score-%j.out
+#SBATCH --error=bench-score-%j.err
+
+set -euo pipefail
+
+# ── settings (override via environment) ──────────────────────────────────────
+BENCH="${BENCH:-intphys_v1}"
+SPLIT="${SPLIT:-dev}"
+N_VIDEOS="${N_VIDEOS:-10}"
+MODEL_SIZE="${MODEL_SIZE:-giant}"
+SAMPLE_FPS="${SAMPLE_FPS:-4}"
+CONTEXT_FRAMES="${CONTEXT_FRAMES:-16}"
+TARGET_FRAMES="${TARGET_FRAMES:-8}"
+STRIDE_DURATION="${STRIDE_DURATION:-6.0}"
+# Only used if the tarball holds PNG frame folders instead of ready-made videos.
+FRAMES_FPS="${FRAMES_FPS:-15}"
+
+source scripts/env.sh
+
+TARBALL="${TARBALL:-$DATA_ROOT/benchmarks_data/$BENCH/$SPLIT.tar.gz}"
+OUT_DIR="runs_results/${BENCH}_${SPLIT}_n${N_VIDEOS}_${MODEL_SIZE}_${SLURM_JOB_ID:-local}"
+
+# Extract into node-local scratch: it is fast and does not count against the /data
+# file quota (some benchmarks ship thousands of PNG frames per clip). Deleted on exit.
+WORK="$(mktemp -d "${SLURM_TMPDIR:-/tmp}/bench.XXXXXX")"
+trap 'rm -rf "$WORK"' EXIT
+
+mkdir -p "$OUT_DIR/labels"
+echo "=== job ${SLURM_JOB_ID:-local} on $(hostname) | started $(date -Iseconds) ==="
+echo "=== GPU: $(nvidia-smi --query-gpu=name,memory.total --format=csv,noheader) ==="
+echo "=== tarball: $TARBALL"
+echo "=== output:  $OUT_DIR"
+
+[[ -f "$TARBALL" ]] || { echo "ERROR: $TARBALL not found" >&2; exit 1; }
+
+# ── 1. list the archive once and pick the first N videos ─────────────────────
+tar -tf "$TARBALL" > "$WORK/members.txt"
+echo "=== archive has $(wc -l < "$WORK/members.txt") entries; top-level layout:"
+head -n 15 "$WORK/members.txt"
+
+if grep -qiE '\.(mp4|avi|mkv|webm)$' "$WORK/members.txt"; then
+    MODE=video
+    grep -iE '\.(mp4|avi|mkv|webm)$' "$WORK/members.txt" | sort | head -n "$N_VIDEOS" > "$WORK/picked.txt"
+else
+    MODE=frames
+    # A "video" is a folder of image frames. If frames sit in a "scene/" subfolder
+    # (IntPhys), the clip folder is its parent; otherwise the frame folder itself.
+    grep -iE '\.(png|jpe?g)$' "$WORK/members.txt" | grep -v '/\(depth\|mask\)/' \
+        | sed -E 's#/[^/]+$##; s#/scene$##' | sort -u | head -n "$N_VIDEOS" > "$WORK/picked.txt"
+fi
+echo "=== mode: $MODE | picked $(wc -l < "$WORK/picked.txt") of requested $N_VIDEOS"
+[[ -s "$WORK/picked.txt" ]] || { echo "ERROR: no videos or frame folders found in archive" >&2; exit 1; }
+
+# ── 2. extract only the picked videos (plus their status.json labels) ────────
+if [[ "$MODE" == video ]]; then
+    tar -xf "$TARBALL" -C "$WORK" -T "$WORK/picked.txt"
+    mapfile -t VIDEOS < <(sed "s#^#$WORK/#" "$WORK/picked.txt")
+    # Copy a sibling status.json (possible/impossible label) if the archive has one.
+    while IFS= read -r v; do
+        s="$(dirname "$v")/status.json"
+        [[ -f "$s" ]] && cp "$s" "$OUT_DIR/labels/$(basename "$(dirname "$v")")_$(basename "$v").status.json" || true
+    done < <(printf '%s\n' "${VIDEOS[@]}")
+else
+    # One pass over the archive, keeping only the scene frames + status.json of picked folders.
+    grep -iE '\.(png|jpe?g)$|/status\.json$' "$WORK/members.txt" | grep -v '/\(depth\|mask\)/'  \
+        | grep -F -f <(sed 's#$#/#' "$WORK/picked.txt") > "$WORK/extract.txt"
+    tar -xf "$TARBALL" -C "$WORK" -T "$WORK/extract.txt"
+
+    mkdir -p "$WORK/videos"
+    VIDEOS=()
+    while IFS= read -r dir; do
+        # e.g. dev/O1/12/3  ->  dev_O1_12_3
+        name="$(echo "$dir" | sed -E 's#^\./##; s#/#_#g')"
+        out="$WORK/videos/$name.mp4"
+        ffmpeg -loglevel error -y -framerate "$FRAMES_FPS" -pattern_type glob \
+            -i "$WORK/$dir/$([[ -d "$WORK/$dir/scene" ]] && echo scene/)*.*" -c:v libx264 -pix_fmt yuv420p "$out"
+        VIDEOS+=("$out")
+        [[ -f "$WORK/$dir/status.json" ]] && cp "$WORK/$dir/status.json" "$OUT_DIR/labels/$name.status.json"
+    done < "$WORK/picked.txt"
+fi
+
+printf '%s\n' "${VIDEOS[@]}" > "$OUT_DIR/selected_videos.txt"
+echo "=== scoring ${#VIDEOS[@]} videos:"
+printf '    %s\n' "${VIDEOS[@]}"
+
+# ── 3. score ─────────────────────────────────────────────────────────────────
+python3 main.py \
+  "${VIDEOS[@]}" \
+  --model-size "$MODEL_SIZE" \
+  --sample-fps "$SAMPLE_FPS" \
+  --context-frames "$CONTEXT_FRAMES" \
+  --target-frames "$TARGET_FRAMES" \
+  --stride-duration "$STRIDE_DURATION" \
+  --segments-dir "$OUT_DIR/segments" \
+  --output "$OUT_DIR/results.csv"
+
+echo "=== done: $(date -Iseconds) | results in $OUT_DIR ==="
