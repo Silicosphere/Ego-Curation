@@ -4,11 +4,11 @@
 # (.tar.gz / .tgz / .tar) with the V-JEPA surprise pipeline.
 # Submit from the repository root:
 #
-#   sbatch scripts/score/score_benchmark.sbatch                       # intphys_v1 dev, 10 videos
-#   BENCH=intphys_v1 SPLIT=dev N_VIDEOS=20 sbatch --job-name=bench-score scripts/score/score_benchmark.sbatch
-#   TARBALL=/path/to/other.tar.gz BENCH=mybench SPLIT=test sbatch scripts/score/score_benchmark.sbatch
+#   sbatch scripts/score/score_benchmark.sh                       # intphys_v1 dev, 10 videos
+#   BENCH=intphys_v1 SPLIT=dev N_VIDEOS=20 sbatch --job-name=bench-score scripts/score/score_benchmark.sh
+#   TARBALL=/path/to/other.tar.gz BENCH=mybench SPLIT=test sbatch scripts/score/score_benchmark.sh
 #
-# Settings (environment variables, all optional):
+# Settings (environment variables, all optional):   
 #   BENCH            benchmark folder / label        (default: intphys_v1)
 #   SPLIT            split name, used for the file   (default: dev)
 #   TARBALL          archive path   (default: $DATA_ROOT/benchmarks_data/$BENCH/$SPLIT.tar.gz)
@@ -70,17 +70,17 @@ echo "=== output:  $OUT_DIR"
 # ── 1. list the archive once and pick the first N videos ─────────────────────
 tar -tf "$TARBALL" > "$WORK/members.txt"
 echo "=== archive has $(wc -l < "$WORK/members.txt") entries; top-level layout:"
-head -n 15 "$WORK/members.txt"
+sed -n "1,15p" "$WORK/members.txt"
 
 if grep -qiE '\.(mp4|avi|mkv|webm)$' "$WORK/members.txt"; then
     MODE=video
-    grep -iE '\.(mp4|avi|mkv|webm)$' "$WORK/members.txt" | sort | head -n "$N_VIDEOS" > "$WORK/picked.txt"
+    grep -iE '\.(mp4|avi|mkv|webm)$' "$WORK/members.txt" | sort | sed -n "1,${N_VIDEOS}p" > "$WORK/picked.txt"
 else
     MODE=frames
     # A "video" is a folder of image frames. If frames sit in a "scene/" subfolder
     # (IntPhys), the clip folder is its parent; otherwise the frame folder itself.
     grep -iE '\.(png|jpe?g)$' "$WORK/members.txt" | grep -v '/\(depth\|mask\)/' \
-        | sed -E 's#/[^/]+$##; s#/scene$##' | sort -u | head -n "$N_VIDEOS" > "$WORK/picked.txt"
+        | sed -E 's#/[^/]+$##; s#/scene$##' | sort -u | sed -n "1,${N_VIDEOS}p" > "$WORK/picked.txt"
 fi
 echo "=== mode: $MODE | picked $(wc -l < "$WORK/picked.txt") of requested $N_VIDEOS"
 [[ -s "$WORK/picked.txt" ]] || { echo "ERROR: no videos or frame folders found in archive" >&2; exit 1; }
